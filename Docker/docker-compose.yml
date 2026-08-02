@@ -7,10 +7,16 @@ version: '3.9'
 #   3. mem_limit on every service, to size the target droplet.
 #   4. All credentials are interpolated from Docker/.env (gitignored). None are
 #      committed. See Docker/.env.example.
-#   5. Added a `mailpit` service as a local mail catcher.
+#   5. Added a `mailpit` mail catcher, behind the `mailpit` profile so it is
+#      OFF by default and cannot become the mail path by accident.
 #   6. Per-service `networks:` converted from a list-of-mappings to the mapping
 #      form the Compose spec actually defines. The upstream form is not valid
 #      per the schema and is rejected by some Compose v2 versions.
+#   7. Infrastructure ports bound to 127.0.0.1 instead of 0.0.0.0 — this stack
+#      runs on an internet-facing droplet, not a workstation. See the note on
+#      the db service.
+#   8. DoNotBroadcast defaults to true. Nothing is sent to real members until
+#      that is deliberately turned off in Docker/.env.
 #
 # CAP-MOD: Why credentials live here and not in resgrid.env — Compose does NOT
 # interpolate ${VAR} inside files listed under `env_file:`; those values are
@@ -64,6 +70,28 @@ x-redcap-app-env: &redcap-app-env
   RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForWebjobs: "${SENTRY_DSN_WEBJOBS:-}"
   RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForEventing: "${SENTRY_DSN_EVENTING:-}"
 
+  # --- Outbound broadcast master switch ---------------------------------------
+  # CAP-MOD: added, and defaults to TRUE. DoNotBroadcast blocks every outbound
+  # path — email, SMS, push, and voice — regardless of provider configuration.
+  # It is the one setting standing between a test dispatch and paging real CAP
+  # members. Turn it off only deliberately, in Docker/.env, once the department
+  # roster is known to be correct.
+  # Caveat: BypassDoNotBroadcastDepartments defaults to {1} upstream, so
+  # department 1 sends anyway. Do not use department 1 for testing.
+  RESGRID__SystemBehaviorConfig__DoNotBroadcast: "${DO_NOT_BROADCAST:-true}"
+
+  # --- SMTP -------------------------------------------------------------------
+  # CAP-MOD: moved here from resgrid.env and left DELIBERATELY UNCONFIGURED.
+  # Blank host means the config default ("localhost") stands, nothing listens
+  # there, and mail fails closed. Set these in Docker/.env when the relay is
+  # chosen — or point them at the mailpit profile (mailpit / 1025) to capture
+  # mail instead of delivering it.
+  RESGRID__OutboundEmailServerConfig__Host: "${SMTP_HOST:-}"
+  RESGRID__OutboundEmailServerConfig__Port: "${SMTP_PORT:-}"
+  RESGRID__OutboundEmailServerConfig__UserName: "${SMTP_USERNAME:-}"
+  RESGRID__OutboundEmailServerConfig__Password: "${SMTP_PASSWORD:-}"
+  RESGRID__OutboundEmailServerConfig__EnableSsl: "${SMTP_ENABLE_SSL:-}"
+
   # --- SignalWire (SMS) -------------------------------------------------------
   # Placeholders only. No live SMS send is in scope for session 1.
   RESGRID__NumberProviderConfig__SignalWireApiUrl: "${SIGNALWIRE_API_URL:-}"
@@ -74,6 +102,14 @@ x-redcap-app-env: &redcap-app-env
 services:
   web:
     image: "resgridllc/resgridwebcore:0.6.70"
+    # CAP-MOD NOTE (unresolved — needs a decision before real users exist):
+    # web/api/events stay published on all interfaces because they ARE the
+    # application. But that means plaintext HTTP on a public droplet: login
+    # credentials and API tokens travel in the clear and can be read or replayed
+    # by anyone on the path. nginx and certbot are defined below but
+    # unconfigured, and TLS was explicitly out of scope for session 1.
+    # Until TLS terminates in front of these, restrict access at the cloud
+    # firewall or keep the droplet off public DNS.
     ports:
       - "5151:80"
     env_file:
@@ -154,7 +190,9 @@ services:
       - redis
       - rabbitmq
       - mongodb
-      - mailpit
+      # CAP-MOD: mailpit deliberately NOT listed. It sits behind a profile, and
+      # Compose rejects the file outright when an enabled service depends_on a
+      # profile-disabled one.
     environment:
       <<: *redcap-app-env
       WAIT_HOSTS: "db:1433,redis:6379,rabbitmq:5672,mongodb:27017"
@@ -162,8 +200,18 @@ services:
       WAIT_TIMEOUT: "180"
 
   db:
+    # CAP-MOD: bound to loopback. Upstream published this as "5157:1433", which
+    # Docker binds to 0.0.0.0 — on an internet-facing droplet that is SQL Server
+    # exposed to the world, and Docker's iptables rules bypass ufw, so a host
+    # firewall does not save you. The same change is applied to redis,
+    # rabbitmq, and mongodb.
+    #
+    # Inter-container traffic is unaffected: services reach each other over the
+    # rgmain network by service name, not through published host ports. These
+    # mappings exist only for admin access from the host — tunnel in over SSH:
+    #     ssh -L 5157:127.0.0.1:5157 <user>@<host>
     ports:
-      - "5157:1433"
+      - "127.0.0.1:5157:1433"
     mem_limit: 2560m
     networks:
       rgmain:
@@ -194,7 +242,10 @@ services:
     image: "redis:alpine"
     command: redis-server --save 60 1 --loglevel warning
     ports:
-     - "5158:6379"
+     # CAP-MOD: loopback only — Redis has no password here (see
+     # CacheConfig__RedisConnectionString) and would otherwise be an open,
+     # unauthenticated data store on a public interface.
+     - "127.0.0.1:5158:6379"
     restart: always
     mem_limit: 256m
     networks:
@@ -214,7 +265,8 @@ services:
       - RABBITMQ_DEFAULT_USER=${RABBITMQ_USERNAME:?set RABBITMQ_USERNAME in Docker/.env}
       - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in Docker/.env}
     ports:
-      - "5159:5672"
+      # CAP-MOD: loopback only.
+      - "127.0.0.1:5159:5672"
     restart: always
     mem_limit: 512m
     networks:
@@ -228,7 +280,10 @@ services:
   mongodb:
     image: mongo:4.4.18
     ports:
-      - 27017:27017
+      # CAP-MOD: loopback only. Upstream published 27017 on all interfaces —
+      # internet-exposed MongoDB is the single most reliably mass-scanned and
+      # ransomed service on the internet.
+      - "127.0.0.1:27017:27017"
     restart: always
     mem_limit: 512m
     networks:
@@ -244,15 +299,30 @@ services:
       - ./docker-data/mongo/db:/data/configdb
       - ./docker-data/mongo/configdb:/data/db
 
-  # CAP-MOD: added. Local mail catcher — SMTP on 1025 (compose network only),
-  # web UI on http://localhost:8025. resgrid.env points SMTP at this host.
-  # Local testing only; it must never be the mail path in a deployed environment.
+  # CAP-MOD: added — mail catcher. SMTP on 1025 (compose network only), web UI
+  # on 8025 bound to LOOPBACK ONLY.
+  #
+  # Behind the `mailpit` profile, so it does NOT start with a plain
+  # `docker compose up`. Enable it deliberately:
+  #     docker compose --profile mailpit up -d
+  # and set SMTP_HOST=mailpit / SMTP_PORT=1025 in Docker/.env to route mail to
+  # it. Nothing points at it otherwise.
+  #
+  # The UI is unauthenticated and shows every captured message, including
+  # password-reset links. It must never be published on a public interface —
+  # reach it over an SSH tunnel:
+  #     ssh -L 8025:127.0.0.1:8025 <user>@<host>
+  #
+  # This is a testing tool. If it is ever the mail path for an environment that
+  # real members depend on, every activation email is silently swallowed.
   mailpit:
     image: axllent/mailpit
     restart: always
     mem_limit: 128m
+    profiles:
+      - mailpit
     ports:
-      - "8025:8025"
+      - "127.0.0.1:8025:8025"
     networks:
       rgmain:
         ipv4_address: 172.16.193.60
