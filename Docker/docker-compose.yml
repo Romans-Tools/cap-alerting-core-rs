@@ -227,16 +227,17 @@ services:
       # Without this, SQL Server sizes itself to the host's RAM, ignores the
       # cgroup limit, and gets OOM-killed.
       - MSSQL_MEMORY_LIMIT_MB=2048
+    # CAP-MOD: bind mounts -> named volumes. This stack is deployed to a remote
+    # daemon via `docker --context redcap-prod`. Compose resolves relative bind
+    # sources against the LOCAL compose file, then hands the daemon an absolute
+    # path — so "./docker-data/sql/data" would arrive at the Linux droplet as a
+    # Windows path and fail. Named volumes are created and managed on the
+    # droplet, which is what we want. Same change applied to mongodb, nginx,
+    # and certbot.
     volumes:
-      - type: bind
-        source: ./docker-data/sql/data
-        target: /var/opt/mssql/data
-      - type: bind
-        source: ./docker-data/sql/log
-        target: /var/opt/mssql/log
-      - type: bind
-        source: ./docker-data/sql/backup
-        target: /var/opt/mssql/backup
+      - mssql-data:/var/opt/mssql/data
+      - mssql-log:/var/opt/mssql/log
+      - mssql-backup:/var/opt/mssql/backup
 
   redis:
     image: "redis:alpine"
@@ -294,10 +295,17 @@ services:
       - MONGO_INITDB_DATABASE=resgrid
       - MONGO_INITDB_ROOT_USERNAME=${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME in Docker/.env}
       - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in Docker/.env}
+    # CAP-MOD: bind mounts -> named volumes (see the db service for why).
+    # Also: upstream mapped ./docker-data/mongo/db -> /data/configdb and
+    # ./docker-data/mongo/configdb -> /data/db, i.e. the two were swapped.
+    # Named correctly here.
+    # CAP-MOD: dropped the ./mongo-entrypoint:/docker-entrypoint-initdb.d mount.
+    # That directory does not exist anywhere in this repo, so the mount only
+    # ever produced an empty auto-created directory — and as a relative bind
+    # source it would break against a remote daemon.
     volumes:
-      - ./mongo-entrypoint:/docker-entrypoint-initdb.d
-      - ./docker-data/mongo/db:/data/configdb
-      - ./docker-data/mongo/configdb:/data/db
+      - mongo-data:/data/db
+      - mongo-config:/data/configdb
 
   # CAP-MOD: added — mail catcher. SMTP on 1025 (compose network only), web UI
   # on 8025 bound to LOOPBACK ONLY.
@@ -335,10 +343,15 @@ services:
       image: nginx:1.15-alpine
       restart: unless-stopped
       mem_limit: 128m
+      # CAP-MOD: bind mounts -> named volumes (see the db service for why).
       volumes:
-        - ./docker-data/nginx:/etc/nginx/conf.d
-        - ./docker-data/certbot/conf:/etc/letsencrypt
-        - ./docker-data/certbot/www:/var/www/certbot
+        - nginx-conf:/etc/nginx/conf.d
+        - certbot-conf:/etc/letsencrypt
+        - certbot-www:/var/www/certbot
+      # NOTE: 80/443 are the only app-facing ports the droplet firewall allows,
+      # and nginx claims them. It is currently unconfigured — nginx-conf starts
+      # empty, so it serves no server blocks. It is holding the ports for the
+      # TLS work that was out of scope for session 1, not doing anything yet.
       ports:
         - "80:80"
         - "443:443"
@@ -347,10 +360,29 @@ services:
       image: certbot/certbot
       restart: unless-stopped
       mem_limit: 128m
+      # CAP-MOD: bind mounts -> named volumes (see the db service for why).
       volumes:
-        - ./docker-data/certbot/conf:/etc/letsencrypt
-        - ./docker-data/certbot/www:/var/www/certbot
+        - certbot-conf:/etc/letsencrypt
+        - certbot-www:/var/www/certbot
       entrypoint: "/bin/sh -c 'trap exit TERM; while :; do certbot renew; sleep 12h & wait $${!}; done;'"
+
+# CAP-MOD: added. Named volumes replacing upstream's relative bind mounts, which
+# cannot work against a remote daemon. These live on the droplet under
+# /var/lib/docker/volumes/ and SURVIVE `docker compose down`. To wipe state,
+# `docker --context redcap-prod compose down -v`.
+#
+# Back these up before they hold anything real:
+#   docker --context redcap-prod run --rm -v redcap_mssql-data:/d -v /backup:/b \
+#     alpine tar czf /b/mssql.tgz /d
+volumes:
+  mssql-data:
+  mssql-log:
+  mssql-backup:
+  mongo-data:
+  mongo-config:
+  nginx-conf:
+  certbot-conf:
+  certbot-www:
 
 networks:
     rgmain:
