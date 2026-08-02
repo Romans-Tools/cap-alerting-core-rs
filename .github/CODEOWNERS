@@ -1,0 +1,57 @@
+# CODEOWNERS — RedCap (cap-alerting-core-rs)
+#
+# Review requirements for security-sensitive paths. See CAP-AGENTS.md for the
+# rationale behind each entry.
+#
+# NOTE FOR OPERATOR: @Romans-Tools/security-reviewers is a placeholder team name.
+# Replace it with the real GitHub team slug. CODEOWNERS is silently ignored for
+# entries naming a team that does not exist or lacks write access to this repo, so
+# verify on a test PR that the review request actually appears.
+#
+# Later matches win in CODEOWNERS — the most specific rules are at the bottom.
+
+# ---------------------------------------------------------------------------
+# Default: no global owner. Only the paths below require security review.
+# ---------------------------------------------------------------------------
+
+# --- Public REST API surface ------------------------------------------------
+Web/Resgrid.Web.Services/**          @Romans-Tools/security-reviewers
+
+# --- Data access ------------------------------------------------------------
+Repositories/**                      @Romans-Tools/security-reviewers
+
+# --- Notification egress (SMS / voice / email / push) -----------------------
+Providers/Resgrid.Providers.Number/**      @Romans-Tools/security-reviewers
+Providers/Resgrid.Providers.Email/**       @Romans-Tools/security-reviewers
+Providers/Resgrid.Providers.Messaging/**   @Romans-Tools/security-reviewers
+Providers/Resgrid.Providers.Voip/**        @Romans-Tools/security-reviewers
+
+# --- Dependency / supply chain ----------------------------------------------
+**/*.csproj                          @Romans-Tools/security-reviewers
+**/packages.config                   @Romans-Tools/security-reviewers
+nuget.config                         @Romans-Tools/security-reviewers
+NuGet.config                         @Romans-Tools/security-reviewers
+Directory.Build.props                @Romans-Tools/security-reviewers
+Directory.Packages.props             @Romans-Tools/security-reviewers
+
+# --- Deployment topology, credential wiring, exposed ports ------------------
+Docker/**                            @Romans-Tools/security-reviewers
+.github/workflows/**                 @Romans-Tools/security-reviewers
+
+# --- Governance -------------------------------------------------------------
+CAP-AGENTS.md                        @Romans-Tools/security-reviewers
+.github/CODEOWNERS                   @Romans-Tools/security-reviewers
+
+# --- Authentication / identity / claims -------------------------------------
+# gitignore-style globs cannot express "any path containing Auth", so these are
+# enumerated. Anything matching *Auth*, *Identity*, or *Claims* is security
+# sensitive by policy (CAP-AGENTS.md) whether or not it is listed here — if you
+# add such a file, add it to this block in the same PR.
+Providers/Resgrid.Providers.Claims/**      @Romans-Tools/security-reviewers
+**/*Auth*                                  @Romans-Tools/security-reviewers
+**/*Authentication*                        @Romans-Tools/security-reviewers
+**/*Authorization*                         @Romans-Tools/security-reviewers
+**/*Identity*                              @Romans-Tools/security-reviewers
+**/*Claims*                                @Romans-Tools/security-reviewers
+**/*Oidc*                                  @Romans-Tools/security-reviewers
+**/*OpenId*                                @Romans-Tools/security-reviewers
