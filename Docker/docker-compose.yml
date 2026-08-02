@@ -1,5 +1,76 @@
 version: '3.9'
 
+# CAP-MOD: RedCap trimmed local stack. Summary of divergence from upstream:
+#   1. Removed the `elk` service; error logging is Sentry (see resgrid.env).
+#   2. rabbitmq:3-management -> rabbitmq:3, and WAIT_HOSTS moved off the
+#      management port (see the rabbitmq service for details).
+#   3. mem_limit on every service, to size the target droplet.
+#   4. All credentials are interpolated from Docker/.env (gitignored). None are
+#      committed. See Docker/.env.example.
+#   5. Added a `mailpit` service as a local mail catcher.
+#   6. Per-service `networks:` converted from a list-of-mappings to the mapping
+#      form the Compose spec actually defines. The upstream form is not valid
+#      per the schema and is rejected by some Compose v2 versions.
+#
+# CAP-MOD: Why credentials live here and not in resgrid.env — Compose does NOT
+# interpolate ${VAR} inside files listed under `env_file:`; those values are
+# passed through literally. Only the `environment:` block is interpolated. So
+# every secret-bearing setting moved out of resgrid.env into the anchor below,
+# and resgrid.env now holds non-secret configuration only. `environment:` also
+# takes precedence over `env_file:`, so these win on any overlap.
+#
+# Required variables use ${VAR:?message} so the stack fails loudly on a missing
+# value rather than silently booting with an empty password.
+
+x-redcap-app-env: &redcap-app-env
+  # --- SQL Server -------------------------------------------------------------
+  RESGRID__DataConfig__ConnectionString: "Server=db;Database=Resgrid;User Id=sa;Password=${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in Docker/.env};MultipleActiveResultSets=True;TrustServerCertificate=True;Connection Timeout=30;"
+  RESGRID__OidcConfig__ConnectionString: "Server=db;Database=ResgridOIDC;User Id=sa;Password=${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in Docker/.env};MultipleActiveResultSets=True;TrustServerCertificate=True;"
+  RESGRID__WorkerConfig__WorkerDbConnectionString: "Data Source=db;Initial Catalog=ResgridWorkers;User Id=sa;Password=${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in Docker/.env};MultipleActiveResultSets=True;"
+
+  # --- MongoDB ----------------------------------------------------------------
+  # CAP-MOD: upstream pointed this at a hardcoded LAN address (192.168.1.67),
+  # which cannot resolve from inside the compose network. Now uses the service name.
+  RESGRID__DataConfig__NoSqlConnectionString: "mongodb://${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME in Docker/.env}:${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in Docker/.env}@mongodb:27017"
+
+  # --- RabbitMQ ---------------------------------------------------------------
+  # NOTE: "Rabbbit" (three b's) is an upstream typo in ServiceBusConfig.cs.
+  # The env key must match the field name exactly or the value is ignored.
+  RESGRID__ServiceBusConfig__RabbitUsername: "${RABBITMQ_USERNAME:?set RABBITMQ_USERNAME in Docker/.env}"
+  RESGRID__ServiceBusConfig__RabbbitPassword: "${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in Docker/.env}"
+
+  # --- Encryption passphrases -------------------------------------------------
+  # Passed through PBKDF2 (SymmetricEncryption.cs), so any length is valid.
+  RESGRID__SystemBehaviorConfig__ExternalLinkUrlParamPassphrase: "${EXTERNAL_LINK_PASSPHRASE:?set EXTERNAL_LINK_PASSPHRASE in Docker/.env}"
+  RESGRID__SystemBehaviorConfig__ExternalAudioUrlParamPasshprase: "${EXTERNAL_AUDIO_PASSPHRASE:?set EXTERNAL_AUDIO_PASSPHRASE in Docker/.env}"
+  RESGRID__SystemBehaviorConfig__ApiTokenEncryptionPassphrase: "${API_TOKEN_PASSPHRASE:?set API_TOKEN_PASSPHRASE in Docker/.env}"
+  RESGRID__WorkerConfig__PayloadKey: "${WORKER_PAYLOAD_KEY:?set WORKER_PAYLOAD_KEY in Docker/.env}"
+
+  # --- OpenID Connect certificates --------------------------------------------
+  # CAP-MOD: upstream ships working PFX private keys inline in resgrid.env.
+  # Those are published in a public repository and must never be used. Generate
+  # your own; see Docker/README-BRINGUP.md.
+  RESGRID__OidcConfig__EncryptionCert: "${OIDC_ENCRYPTION_CERT:?set OIDC_ENCRYPTION_CERT in Docker/.env}"
+  RESGRID__OidcConfig__SigningCert: "${OIDC_SIGNING_CERT:?set OIDC_SIGNING_CERT in Docker/.env}"
+
+  # --- Sentry DSNs ------------------------------------------------------------
+  # Optional. An EMPTY value disables Sentry; a malformed value throws at
+  # logger init. Leave blank unless you have a real DSN.
+  # CAP-MOD: upstream used the key ...__ExternalErrorServiceUrl, which matches no
+  # field on ExternalErrorConfig and was silently discarded. The field is
+  # ExternalErrorServiceUrlForApi.
+  RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForApi: "${SENTRY_DSN_API:-}"
+  RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForWebsite: "${SENTRY_DSN_WEBSITE:-}"
+  RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForWebjobs: "${SENTRY_DSN_WEBJOBS:-}"
+  RESGRID__ExternalErrorConfig__ExternalErrorServiceUrlForEventing: "${SENTRY_DSN_EVENTING:-}"
+
+  # --- SignalWire (SMS) -------------------------------------------------------
+  # Placeholders only. No live SMS send is in scope for session 1.
+  RESGRID__NumberProviderConfig__SignalWireApiUrl: "${SIGNALWIRE_API_URL:-}"
+  RESGRID__NumberProviderConfig__SignalWireAccountSid: "${SIGNALWIRE_ACCOUNT_SID:-}"
+  RESGRID__NumberProviderConfig__SignalWireApiKey: "${SIGNALWIRE_API_KEY:-}"
+  RESGRID__NumberProviderConfig__SignalWireResgridNumber: "${SIGNALWIRE_NUMBER:-}"
+
 services:
   web:
     image: "resgridllc/resgridwebcore:0.6.70"
@@ -8,9 +79,10 @@ services:
     env_file:
       - resgrid.env
     restart: always
+    mem_limit: 768m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.51
+      rgmain:
+        ipv4_address: 172.16.193.51
     depends_on:
       - api
       - events
@@ -20,8 +92,9 @@ services:
       - worker
       - mongodb
     environment:
-      - WAIT_HOSTS=db:1433,redis:6379,rabbitmq:15672,api:80,mongodb:27017
-      - WAIT_TIMEOUT=300
+      <<: *redcap-app-env
+      WAIT_HOSTS: "db:1433,redis:6379,rabbitmq:5672,api:80,mongodb:27017"
+      WAIT_TIMEOUT: "300"
 
   api:
     image: "resgridllc/resgridwebservices:0.6.70"
@@ -30,9 +103,10 @@ services:
     env_file:
       - resgrid.env
     restart: always
+    mem_limit: 768m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.52
+      rgmain:
+        ipv4_address: 172.16.193.52
     depends_on:
       - events
       - db
@@ -41,8 +115,9 @@ services:
       - worker
       - mongodb
     environment:
-      - WAIT_HOSTS=db:1433,redis:6379,rabbitmq:15672,events:80,mongodb:27017
-      - WAIT_TIMEOUT=300
+      <<: *redcap-app-env
+      WAIT_HOSTS: "db:1433,redis:6379,rabbitmq:5672,events:80,mongodb:27017"
+      WAIT_TIMEOUT: "300"
 
   events:
     image: "resgridllc/resgridwebevents:0.6.70"
@@ -51,48 +126,60 @@ services:
     env_file:
       - resgrid.env
     restart: always
+    mem_limit: 512m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.53
+      rgmain:
+        ipv4_address: 172.16.193.53
     depends_on:
       - db
       - redis
       - rabbitmq
     environment:
-      - WAIT_HOSTS=db:1433,redis:6379,rabbitmq:15672
-      - WAIT_AFTER=120
-      - WAIT_TIMEOUT=300
+      <<: *redcap-app-env
+      WAIT_HOSTS: "db:1433,redis:6379,rabbitmq:5672"
+      WAIT_AFTER: "120"
+      WAIT_TIMEOUT: "300"
 
   worker:
     image: "resgridllc/resgridworkersconsole:0.6.70"
     env_file:
       - resgrid.env
     restart: always
+    mem_limit: 768m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.54
+      rgmain:
+        ipv4_address: 172.16.193.54
     depends_on:
       - db
       - redis
       - rabbitmq
       - mongodb
+      - mailpit
     environment:
-      - WAIT_HOSTS=db:1433,redis:6379,rabbitmq:15672,mongodb:27017
-      - WAIT_AFTER=90
-      - WAIT_TIMEOUT=180
+      <<: *redcap-app-env
+      WAIT_HOSTS: "db:1433,redis:6379,rabbitmq:5672,mongodb:27017"
+      WAIT_AFTER: "90"
+      WAIT_TIMEOUT: "180"
 
   db:
     ports:
       - "5157:1433"
+    mem_limit: 2560m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.55
+      rgmain:
+        ipv4_address: 172.16.193.55
     build: ./db
     environment:
-      - SA_PASSWORD=Resgrid123!!
+      # CAP-MOD: password now supplied from Docker/.env instead of hardcoded.
+      # Docker/db/initdbs.sh reads the same variable.
+      - SA_PASSWORD=${MSSQL_SA_PASSWORD:?set MSSQL_SA_PASSWORD in Docker/.env}
       - ACCEPT_EULA=Y
       - MSSQL_PID=Express
-    volumes: 
+      # CAP-MOD: cap SQL Server's own buffer pool below the container limit.
+      # Without this, SQL Server sizes itself to the host's RAM, ignores the
+      # cgroup limit, and gets OOM-killed.
+      - MSSQL_MEMORY_LIMIT_MB=2048
+    volumes:
       - type: bind
         source: ./docker-data/sql/data
         target: /var/opt/mssql/data
@@ -109,54 +196,75 @@ services:
     ports:
      - "5158:6379"
     restart: always
+    mem_limit: 256m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.56
+      rgmain:
+        ipv4_address: 172.16.193.56
 
   rabbitmq:
-    image: rabbitmq:3-management
+    # CAP-MOD: rabbitmq:3-management -> rabbitmq:3. The management plugin is not
+    # needed locally and costs ~100MB of RSS.
+    # CAP-MOD: consequence of the above — the management UI on 15672 no longer
+    # exists, so the published 5160:15672 mapping is gone and every service's
+    # WAIT_HOSTS now waits on the AMQP port 5672 instead. Upstream waited on
+    # 15672; left unchanged, every app service would block until WAIT_TIMEOUT
+    # and the stack would never come up.
+    image: rabbitmq:3
     environment:
-      - RABBITMQ_DEFAULT_USER=resgrid
-      - RABBITMQ_DEFAULT_PASS=Resgrid321!
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_USERNAME:?set RABBITMQ_USERNAME in Docker/.env}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_PASSWORD:?set RABBITMQ_PASSWORD in Docker/.env}
     ports:
-      - "5160:15672"
       - "5159:5672"
     restart: always
+    mem_limit: 512m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.57
+      rgmain:
+        ipv4_address: 172.16.193.57
 
-  elk:
-    image: sebp/elk
-    ports:
-      - "5163:5601"
-      - "5164:9200"
-      - "5165:5044"
-    restart: always
-    networks:
-      - rgmain:
-          ipv4_address: 172.16.193.58
-      
+  # CAP-MOD: the `elk` service (sebp/elk, ~2GB RSS) was removed. Error logging
+  # is Sentry — RESGRID__SystemBehaviorConfig__ErrorLoggerType=1 in resgrid.env,
+  # DSNs in the anchor above. It occupied 172.16.193.58, now free.
+
   mongodb:
     image: mongo:4.4.18
     ports:
       - 27017:27017
     restart: always
+    mem_limit: 512m
     networks:
-      - rgmain:
-          ipv4_address: 172.16.193.59
+      rgmain:
+        ipv4_address: 172.16.193.59
     environment:
+      # CAP-MOD: root credentials now supplied from Docker/.env.
       - MONGO_INITDB_DATABASE=resgrid
-      - MONGO_INITDB_ROOT_USERNAME=resgridUser
-      - MONGO_INITDB_ROOT_PASSWORD=Resgrid123!!
+      - MONGO_INITDB_ROOT_USERNAME=${MONGO_ROOT_USERNAME:?set MONGO_ROOT_USERNAME in Docker/.env}
+      - MONGO_INITDB_ROOT_PASSWORD=${MONGO_ROOT_PASSWORD:?set MONGO_ROOT_PASSWORD in Docker/.env}
     volumes:
       - ./mongo-entrypoint:/docker-entrypoint-initdb.d
       - ./docker-data/mongo/db:/data/configdb
       - ./docker-data/mongo/configdb:/data/db
 
+  # CAP-MOD: added. Local mail catcher — SMTP on 1025 (compose network only),
+  # web UI on http://localhost:8025. resgrid.env points SMTP at this host.
+  # Local testing only; it must never be the mail path in a deployed environment.
+  mailpit:
+    image: axllent/mailpit
+    restart: always
+    mem_limit: 128m
+    ports:
+      - "8025:8025"
+    networks:
+      rgmain:
+        ipv4_address: 172.16.193.60
+    environment:
+      - MP_SMTP_AUTH_ACCEPT_ANY=1
+      - MP_SMTP_AUTH_ALLOW_INSECURE=1
+      - MP_MAX_MESSAGES=500
+
   nginx:
       image: nginx:1.15-alpine
       restart: unless-stopped
+      mem_limit: 128m
       volumes:
         - ./docker-data/nginx:/etc/nginx/conf.d
         - ./docker-data/certbot/conf:/etc/letsencrypt
@@ -168,6 +276,7 @@ services:
   certbot:
       image: certbot/certbot
       restart: unless-stopped
+      mem_limit: 128m
       volumes:
         - ./docker-data/certbot/conf:/etc/letsencrypt
         - ./docker-data/certbot/www:/var/www/certbot
