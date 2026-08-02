@@ -277,3 +277,23 @@ Web/Resgrid.WebCore/wwwroot/lib/*
 opencode.json
 .dual-graph-pro/
 .mcp.json
+
+# CAP-MOD: RedCap — files holding real credentials. Never commit.
+# Docker/.env is the only place real values live; .env.example is the committed
+# template and is re-included below.
+Docker/.env
+Docker/.env.*
+!Docker/.env.example
+.env
+.env.local
+*.env.local
+Docker/secrets/
+
+# CAP-MOD: RedCap — key material. The upstream patterns above are `.crt`/`.key`/
+# `.pem`/`.pfx`, which match only files named exactly that, not *.crt etc. The
+# OIDC signing and encryption certificates are generated as .pfx files locally.
+*.pfx
+*.p12
+*.key
+*.crt
+*.pem
