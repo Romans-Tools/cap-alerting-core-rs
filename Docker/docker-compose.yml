@@ -1,10 +1,23 @@
 version: '3.9'
 
+# CAP-MOD: explicit project name. Without it Compose derives the project from the
+# directory name — "docker" — which would namespace every container, network and
+# volume on the droplet as docker_*. Named volumes are therefore redcap_mssql-data
+# and so on. Changing this later orphans the existing volumes.
+name: redcap
+
 # CAP-MOD: RedCap trimmed local stack. Summary of divergence from upstream:
 #   1. Removed the `elk` service; error logging is Sentry (see resgrid.env).
 #   2. rabbitmq:3-management -> rabbitmq:3, and WAIT_HOSTS moved off the
 #      management port (see the rabbitmq service for details).
-#   3. mem_limit on every service, to size the target droplet.
+#   3. mem_limit on every service, retuned for a 3.8GB / 2 vCPU droplet.
+#      These are per-container CEILINGS that stop one service starving the
+#      others — the SUM (~4.4GB) deliberately exceeds physical RAM, which is
+#      normal, because limits are not reservations. Expected combined usage is
+#      ~2.5-2.8GB against 3.8GB. The droplet needs a swap file to absorb spikes;
+#      see Docker/README-BRINGUP.md.
+#      DO NOT lower db below 2048m: SQL Server refuses to start at all when its
+#      container limit is under ~2000MB.
 #   4. All credentials are interpolated from Docker/.env (gitignored). None are
 #      committed. See Docker/.env.example.
 #   5. Added a `mailpit` mail catcher, behind the `mailpit` profile so it is
@@ -115,7 +128,7 @@ services:
     env_file:
       - resgrid.env
     restart: always
-    mem_limit: 768m
+    mem_limit: 384m
     networks:
       rgmain:
         ipv4_address: 172.16.193.51
@@ -139,7 +152,7 @@ services:
     env_file:
       - resgrid.env
     restart: always
-    mem_limit: 768m
+    mem_limit: 384m
     networks:
       rgmain:
         ipv4_address: 172.16.193.52
@@ -162,7 +175,7 @@ services:
     env_file:
       - resgrid.env
     restart: always
-    mem_limit: 512m
+    mem_limit: 320m
     networks:
       rgmain:
         ipv4_address: 172.16.193.53
@@ -181,7 +194,9 @@ services:
     env_file:
       - resgrid.env
     restart: always
-    mem_limit: 768m
+    # Slightly higher than web/api: this service runs the DODBUPGRADE schema
+    # migration at startup, which is the memory peak of the whole bring-up.
+    mem_limit: 448m
     networks:
       rgmain:
         ipv4_address: 172.16.193.54
@@ -212,7 +227,10 @@ services:
     #     ssh -L 5157:127.0.0.1:5157 <user>@<host>
     ports:
       - "127.0.0.1:5157:1433"
-    mem_limit: 2560m
+    # CAP-MOD: 2048m is a FLOOR, not a tuning choice. SQL Server checks the
+    # container memory limit at startup and refuses to run below ~2000MB
+    # ("This program requires a machine with at least 2000 megabytes").
+    mem_limit: 2048m
     networks:
       rgmain:
         ipv4_address: 172.16.193.55
@@ -226,7 +244,9 @@ services:
       # CAP-MOD: cap SQL Server's own buffer pool below the container limit.
       # Without this, SQL Server sizes itself to the host's RAM, ignores the
       # cgroup limit, and gets OOM-killed.
-      - MSSQL_MEMORY_LIMIT_MB=2048
+      # CAP-MOD: 1024 (was 2048) — the buffer pool must sit well inside the
+      # 2048m container limit, leaving room for SQL Server's non-buffer memory.
+      - MSSQL_MEMORY_LIMIT_MB=1024
     # CAP-MOD: bind mounts -> named volumes. This stack is deployed to a remote
     # daemon via `docker --context redcap-prod`. Compose resolves relative bind
     # sources against the LOCAL compose file, then hands the daemon an absolute
@@ -248,7 +268,7 @@ services:
      # unauthenticated data store on a public interface.
      - "127.0.0.1:5158:6379"
     restart: always
-    mem_limit: 256m
+    mem_limit: 96m
     networks:
       rgmain:
         ipv4_address: 172.16.193.56
@@ -269,7 +289,7 @@ services:
       # CAP-MOD: loopback only.
       - "127.0.0.1:5159:5672"
     restart: always
-    mem_limit: 512m
+    mem_limit: 320m
     networks:
       rgmain:
         ipv4_address: 172.16.193.57
@@ -286,7 +306,7 @@ services:
       # ransomed service on the internet.
       - "127.0.0.1:27017:27017"
     restart: always
-    mem_limit: 512m
+    mem_limit: 320m
     networks:
       rgmain:
         ipv4_address: 172.16.193.59
@@ -326,7 +346,7 @@ services:
   mailpit:
     image: axllent/mailpit
     restart: always
-    mem_limit: 128m
+    mem_limit: 96m
     profiles:
       - mailpit
     ports:
@@ -342,7 +362,7 @@ services:
   nginx:
       image: nginx:1.15-alpine
       restart: unless-stopped
-      mem_limit: 128m
+      mem_limit: 64m
       # CAP-MOD: bind mounts -> named volumes (see the db service for why).
       volumes:
         - nginx-conf:/etc/nginx/conf.d
@@ -359,7 +379,7 @@ services:
   certbot:
       image: certbot/certbot
       restart: unless-stopped
-      mem_limit: 128m
+      mem_limit: 64m
       # CAP-MOD: bind mounts -> named volumes (see the db service for why).
       volumes:
         - certbot-conf:/etc/letsencrypt

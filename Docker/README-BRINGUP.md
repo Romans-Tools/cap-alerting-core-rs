@@ -1,91 +1,97 @@
-# RedCap — Stack Bring-Up
+# RedCap — Deploying to `redcap-prod`
 
-How to bring the trimmed RedCap stack up on a deployed Linux host. Run every
-command from the `Docker/` directory of the checkout on that host.
+The stack is deployed to a DigitalOcean droplet through the **`redcap-prod`
+Docker context**. Every command runs from this repo's `Docker/` directory on the
+workstation, and targets the droplet's daemon over SSH:
 
-There is no local/workstation bring-up path — RedCap is only ever run in a
-deployed environment.
+```bash
+docker --context redcap-prod compose <command>
+```
 
-**Status: these steps have NOT been executed end-to-end.** They were written
-without access to a Docker runtime. Treat the troubleshooting section as
-predicted failure modes, not observed ones, and correct this file as you go. The
-first person to run this should expect to fix things in it.
+There is no local bring-up. Nothing runs on the workstation.
 
-> **Deploying the droplet itself was out of scope for session 1.** This document
-> covers bringing the stack up once a host exists; provisioning, DNS, TLS, and
-> firewall configuration are not covered and are not done.
+**Status: not yet deployed end-to-end.** Treat troubleshooting below as predicted
+failure modes and correct this file as you go.
 
 ---
 
-## What the stack contains
+## The single most important gotcha: where `.env` lives
 
-| Service | Image | Host binding | mem_limit |
-|---|---|---|---|
-| web | resgridllc/resgridwebcore:0.6.70 | **0.0.0.0:5151** | 768m |
-| api | resgridllc/resgridwebservices:0.6.70 | **0.0.0.0:5152** | 768m |
-| events | resgridllc/resgridwebevents:0.6.70 | **0.0.0.0:5153** | 512m |
-| worker | resgridllc/resgridworkersconsole:0.6.70 | — | 768m |
-| db | SQL Server 2019 Express (built from `./db`) | 127.0.0.1:5157 | 2560m |
-| redis | redis:alpine | 127.0.0.1:5158 | 256m |
-| rabbitmq | rabbitmq:3 | 127.0.0.1:5159 | 512m |
-| mongodb | mongo:4.4.18 | 127.0.0.1:27017 | 512m |
-| mailpit | axllent/mailpit | 127.0.0.1:8025 — **profile `mailpit`, off by default** | 128m |
-| nginx | nginx:1.15-alpine | 80, 443 — defined but unconfigured | 128m |
-| certbot | certbot/certbot | — defined but unconfigured | 128m |
+**`Docker/.env` lives on the WORKSTATION, in this repo — not on the droplet.**
 
-Total of all limits: **~6.9 GB**, so size the host at **8 GB minimum**.
-`mem_limit` is a ceiling, not a reservation — real usage will be lower, which is
-what `RESOURCE-NOTES.md` exists to capture.
+Compose interpolates `${VAR}` **client-side**, before anything is sent to the
+remote daemon. It reads `.env` from the directory containing the compose file.
+The droplet never sees the file; it only receives the already-substituted values
+as container environment variables.
 
-Removed relative to upstream: the `elk` service (~2 GB) and the RabbitMQ
-management UI. The `tracking` profile is not enabled.
+So: fill in `Docker/.env` here, in this checkout. It is gitignored. Putting one
+on the droplet instead has no effect at all, and the deploy will fail on missing
+required variables.
 
-### Network exposure — read this before pointing DNS at the host
+## Droplet facts
 
-Only **web, api, and events** are published on all interfaces. Everything else
-binds to `127.0.0.1` and is reachable only from the host itself or through an
-SSH tunnel. Upstream published SQL Server, Redis, RabbitMQ, and MongoDB on
-`0.0.0.0`; on an internet-facing host that is an unauthenticated Mongo and a
-passwordless Redis open to the world.
+| | |
+|---|---|
+| Host | Ubuntu 24.04.4 LTS, 2 vCPU, **3.82 GB RAM**, 113 GB disk |
+| Docker | Engine 29.7.1, Compose v5.3.1 |
+| SSH user | `deploy` (member of `docker`, **no passwordless sudo**) |
+| Firewall | **22 / 80 / 443 only** |
 
-Note that **Docker's iptables rules bypass `ufw`** — a host firewall does not
-protect a published container port. The binding in the compose file is the
-control that matters.
+### Memory: this droplet is small for this stack
 
-Admin access to the loopback-bound services goes over SSH:
+Configured ceilings total **4448 MB** against **3.82 GB** of RAM. That
+overcommit is deliberate — `mem_limit` is a per-container ceiling that stops one
+service starving the others, not a reservation. Expected combined usage is
+**~2.5–2.8 GB**.
+
+| Service | mem_limit | Note |
+|---|---|---|
+| db | 2048m | **Floor, not a choice.** SQL Server refuses to start when its container limit is below ~2000MB. `MSSQL_MEMORY_LIMIT_MB=1024` keeps the buffer pool well inside it. |
+| worker | 448m | Highest of the app services — it runs the `DODBUPGRADE` schema migration, the memory peak of the whole bring-up. |
+| web / api | 384m each | |
+| events / mongodb / rabbitmq | 320m each | |
+| redis | 96m | |
+| mailpit | 96m | Profile-gated, off by default. |
+| nginx / certbot | 64m each | Inert; holding 80/443 for future TLS. |
+
+**Add swap before deploying.** The droplet has none, so a spike during the schema
+migration becomes an OOM kill rather than a slowdown. Requires root, so this is
+an operator step:
 
 ```bash
-ssh -L 5157:127.0.0.1:5157 <user>@<host>    # SQL Server
-ssh -L 8025:127.0.0.1:8025 <user>@<host>    # Mailpit UI
+sudo fallocate -l 4G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab   # persist across reboot
+free -h                                                       # confirm
 ```
 
-**Still unresolved:** web/api/events serve **plaintext HTTP**. Login credentials
-and API tokens travel in the clear. nginx and certbot are defined but
-unconfigured, and TLS was explicitly out of scope for session 1. Until TLS
-terminates in front of these, restrict access at the cloud firewall or keep the
-host off public DNS.
+If the stack turns out not to fit, the honest fix is resizing the droplet to
+8 GB rather than shaving limits further — `db` is already at its floor.
 
-## Prerequisites
+### Network exposure
 
-- A Linux host with **8 GB RAM minimum** (see totals above) and Docker Engine +
-  Compose v2 (`docker compose version` ≥ 2.x). The compose file uses YAML merge
-  keys, service profiles, and `${VAR:?message}` interpolation — all v2 features.
-- The checkout on the host, with `Docker/.env` created there. `.env` is
-  gitignored and never travels through the repo.
+Only **22, 80, and 443** are open. Everything the stack publishes on 5151/5152/
+5153/8025 and the loopback-bound infrastructure ports is unreachable from the
+internet **by design**. Do not open firewall ports or add public bindings to make
+verification easier — use a tunnel.
+
+`nginx` claims 80/443, the only app-facing ports the firewall allows. It is
+currently unconfigured (its `nginx-conf` volume starts empty, so it serves no
+server blocks). It is holding the ports for the TLS work that was out of scope
+for session 1.
 
 ## Step 1 — Generate the OIDC certificates
 
-The api and events services need an encryption certificate and a signing
-certificate, supplied as **base64 of a PFX with an empty password**. The loader
-is `new X509Certificate2(Convert.FromBase64String(...))` with no password
-argument, so a password-protected PFX throws at startup.
-
-Both services must receive the **same** pair — events validates tokens issued by
-api using the signing certificate.
+Two certificates, supplied as **base64 of a PFX with an empty password**. The
+loader is `new X509Certificate2(Convert.FromBase64String(...))` with no password
+argument, so a password-protected PFX throws at startup. api and events must
+receive the **same** pair — events validates tokens api issued.
 
 > Upstream ships working private keys for these inline in `resgrid.env`. They are
 > published in a public repository, so anyone can forge tokens with them. This
-> fork removed them. Generate your own.
+> fork removed them.
 
 ```bash
 for kind in encryption signing; do
@@ -94,13 +100,11 @@ for kind in encryption signing; do
   openssl pkcs12 -export -out "$kind.pfx" -inkey "$kind.key" -in "$kind.crt" -passout pass:
   echo "${kind}: $(base64 -w0 "$kind.pfx")"
 done
-shred -u encryption.* signing.*    # or rm -f, but do not leave these lying around
+shred -u encryption.* signing.*
 ```
 
-Paste each string into `.env` on a single line, unquoted.
-
 <details>
-<summary>Generating from a Windows workstation instead</summary>
+<summary>From Windows PowerShell instead</summary>
 
 ```powershell
 $enc = New-SelfSignedCertificate -Subject "CN=RedCap OIDC Encryption" `
@@ -115,170 +119,131 @@ $sig = New-SelfSignedCertificate -Subject "CN=RedCap OIDC Signing" `
   -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider"
 [Convert]::ToBase64String($sig.Export('Pfx'))
 ```
-
-`.Export('Pfx')` with no argument produces a password-less PFX. Remove the certs
-from `Cert:\CurrentUser\My` afterward, and do not paste the base64 into chat,
-tickets, or an AI session — it is a private key.
 </details>
 
-## Step 2 — Fill in `.env`
+**These are private keys.** They go into `Docker/.env` and nowhere else — not
+into chat, tickets, commit messages, or an AI session.
+
+## Step 2 — Fill in `Docker/.env` (on the workstation)
 
 ```bash
 cp .env.example .env
 ```
 
-Replace every `CHANGEME_*`. Deliberately leave blank:
+Replace every `CHANGEME_*`. For this first deployment:
 
-- **Sentry DSNs** — blank disables Sentry cleanly; a literal `CHANGEME_...`
+- **SMTP → Mailpit.** Set `SMTP_HOST=mailpit` and `SMTP_PORT=1025`. No real
+  relay yet, so mail is captured rather than delivered.
+- **Sentry, SignalWire** — leave blank. A literal `CHANGEME_...` in a Sentry DSN
   throws at logger initialization.
-- **SignalWire** — out of scope, and filling them in makes the stack capable of
-  sending real SMS.
-- **SMTP** — the relay has not been chosen. Blank means mail fails closed.
+- **`DO_NOT_BROADCAST=true`** until you are ready for the email test.
 
-Leave `DO_NOT_BROADCAST=true`. It blocks every outbound path regardless of
-provider config, and it is the only thing standing between a test dispatch and
-paging real members.
-
-Generating values:
-
-```bash
-openssl rand -base64 32 | tr -d '/+=$'
-```
-
-Two gotchas:
-
-- A literal `$` in any value must be doubled to `$$`. Compose interpolates
-  `.env` values, so `Pa$$w0rd` becomes `Pa`.
-- The SQL Server `sa` password must satisfy SQL Server's own policy — 8+
-  characters, at least three of uppercase / lowercase / digit / symbol — or the
-  db container exits at startup.
-
-Confirm `.env` can never be committed:
+Gotchas: a literal `$` must be doubled to `$$` (Compose interpolates `.env`), and
+the SQL `sa` password must satisfy SQL Server's policy — 8+ characters, three of
+uppercase / lowercase / digit / symbol — or the db container exits at startup.
 
 ```bash
 git check-ignore -v .env      # must print a matching rule
 ```
 
-## Step 3 — Validate before starting
+## Step 3 — Validate
 
 ```bash
-docker compose config >/dev/null && echo OK
+docker --context redcap-prod compose config >/dev/null && echo OK
 ```
 
-Fails loudly and names the variable if a required value is missing from `.env`,
-which is intended — better than booting with an empty password.
+Names the offending variable if anything required is missing, rather than
+deploying with an empty password.
 
-## Step 4 — Bring it up
+## Step 4 — Deploy
 
 ```bash
-docker compose up -d
-docker compose logs -f worker
+docker --context redcap-prod compose --profile mailpit up -d
+docker --context redcap-prod compose logs -f worker
 ```
 
-Expect a **slow first start**. Ordering is enforced by `WAIT_HOSTS`: db, redis,
-rabbitmq, and mongo must accept connections before the app services begin. On
-top of that:
+`--profile mailpit` is required — Mailpit is off by default and is the mail
+target for this deployment. The `db` image builds from `./db`; the build context
+is uploaded from the workstation and built on the droplet.
 
-- `db` sleeps 90s before creating the databases (`db/initdbs.sh`).
-- `worker` waits an extra 90s (`WAIT_AFTER`) and, with `RESGRID__DODBUPGRADE=true`,
-  runs the schema upgrade. It must finish before web/api are usable.
-- `events` waits an extra 120s.
+Expect a **slow first start** (5–10 minutes). `WAIT_HOSTS` gates the app services
+on db/redis/rabbitmq/mongo; `db` sleeps 90s before creating databases; `worker`
+waits a further 90s then runs the schema upgrade; `events` waits 120s. Watch the
+worker log until the upgrade finishes.
 
-Five to ten minutes to a healthy stack on first run is normal. Watch the worker
-log until the database upgrade completes.
+## Step 5 — Verify over an SSH tunnel
 
-## Step 5 — Verify
+Nothing is publicly reachable. Open a tunnel from the workstation:
 
-1. **Web UI** — `http://<host>:5151`. Complete setup; create a test department
+```bash
+ssh -L 5151:localhost:5151 -L 8025:localhost:8025 redcap-prod
+```
+
+Leave it open, then in a browser:
+
+1. **Web UI** — http://localhost:5151. Complete setup; create a test department
    and admin user. **Do not use department 1** — upstream's
    `BypassDoNotBroadcastDepartments` defaults to `{1}`, so department 1 sends
    outbound messages even with `DoNotBroadcast` on.
-2. **API** — `http://<host>:5152` responds.
-3. **Memory** — record a snapshot into `RESOURCE-NOTES.md`:
+2. **Email test** — set `DO_NOT_BROADCAST=false` in `.env`, re-run the `up -d`
+   from step 4 to apply, trigger a test call/dispatch, then open Mailpit at
+   http://localhost:8025. Set it back to `true` afterwards.
+   Mailpit's UI is unauthenticated and shows password-reset links — that is why
+   it is loopback-bound and reached only through the tunnel.
+3. **Memory** — record into `RESOURCE-NOTES.md`:
    ```bash
-   docker stats --no-stream --format "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}"
+   docker --context redcap-prod stats --no-stream \
+     --format "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}"
    ```
-   Take one after the stack has idled a few minutes, and one under the setup
-   work. Record both.
-4. **`mem_limit` applied** — the `LIMIT` half of `MemUsage` should show the
-   configured cap, not total host RAM. If it shows host RAM, the limits are not
-   being applied (see troubleshooting).
 
-### Testing email without sending any
+## Data and backups
 
-Only when you are ready, and with a department that is **not** department 1 and
-contains only addresses you control:
+State lives in named volumes on the droplet (`redcap_mssql-data`,
+`redcap_mongo-data`, …), not in bind mounts. They survive
+`compose down` but **not** `compose down -v`.
 
 ```bash
-docker compose --profile mailpit up -d
+docker --context redcap-prod volume ls
+docker --context redcap-prod run --rm \
+  -v redcap_mssql-data:/d -v /backup:/b alpine tar czf /b/mssql.tgz /d
 ```
 
-Set `SMTP_HOST=mailpit`, `SMTP_PORT=1025`, and `DO_NOT_BROADCAST=false` in
-`.env`, then `docker compose up -d` to apply. Trigger a test call/dispatch and
-read the message at `http://127.0.0.1:8025` **through an SSH tunnel** — the UI is
-unauthenticated and exposes password-reset links.
-
-Set `DO_NOT_BROADCAST=true` again when finished.
+There is no backup schedule yet. Set one up before this holds anything real.
 
 ## Troubleshooting
 
-**Every app service hangs, then dies at `WAIT_TIMEOUT`.**
-Something in `WAIT_HOSTS` never opened. Check `docker compose ps` for a
-dependency that is restarting. Upstream waited on RabbitMQ port **15672** (the
-management UI); this fork runs plain `rabbitmq:3`, which has no management
-plugin, so the waits target **5672**. Do not reintroduce a wait on 15672 while
-running the plain image.
+**A container is OOM-killed (exit 137).** The expected failure on this droplet.
+Check `docker --context redcap-prod compose ps` and the exit code. Confirm swap
+is active (`ssh redcap-prod free -h`). Raise that service's `mem_limit` and
+record the change and its trigger in `RESOURCE-NOTES.md`. If `db` is the victim,
+the droplet needs resizing — it is already at its floor.
 
-**`db` restarts in a loop.**
-Almost always the `sa` password failing SQL Server's complexity policy — the
-error is in `docker compose logs db`. Otherwise check that
-`Docker/docker-data/sql/{data,log,backup}` are writable by the container.
+**`db` restarts in a loop.** Either the `sa` password fails SQL Server's
+complexity policy, or the container limit is below ~2000MB. Both appear in
+`docker --context redcap-prod compose logs db`.
 
-**Databases never get created / login failures after changing a password.**
-`db/initdbs.sh` reads `$SA_PASSWORD`. Mongo and RabbitMQ create their users on
-the **first start of an empty data directory only** — changing `MONGO_ROOT_*` or
-`RABBITMQ_*` after the first bring-up has no effect. Reset with
-`docker compose down -v` and clear `docker-data/mongo/`.
+**Every app service hangs then dies at `WAIT_TIMEOUT`.** Something in
+`WAIT_HOSTS` never opened. Note the waits target RabbitMQ's AMQP port **5672**,
+not the management port 15672 — this fork runs plain `rabbitmq:3`, which has no
+management plugin.
 
-**No application logs anywhere.**
-`ErrorLoggerType=1` (Sentry) with a blank DSN disables the Sentry SDK, and that
-path has no console sink. Set
+**Mount errors mentioning a Windows path.** A bind mount crept back into the
+compose file. Relative bind sources resolve against the *workstation* and are
+meaningless to the droplet's daemon. Use named volumes.
+
+**Mongo/RabbitMQ credential changes have no effect.** Both create their users on
+first start of an empty volume only. Reset with `compose down -v` (destroys data).
+
+**No application logs.** `ErrorLoggerType=1` (Sentry) with a blank DSN disables
+the SDK, and that path has no console sink. Set
 `RESGRID__SystemBehaviorConfig__ErrorLoggerType=2` in `resgrid.env` for console
-logging while debugging, then set it back.
-
-**Email silently does nothing.**
-Expected until SMTP is configured — blank `SMTP_HOST` leaves the default
-`localhost:25`, where nothing is listening, so mail fails closed. Also check
-`DO_NOT_BROADCAST`, which blocks mail before the SMTP layer is reached.
-
-**`docker stats` shows the host's total RAM as the limit.**
-`mem_limit` is honored by `docker compose` in non-swarm mode, which is how this
-stack runs. Deployed with `docker stack deploy` (swarm), `mem_limit` is ignored
-and you need `deploy.resources.limits.memory` instead.
-
-**A service is OOM-killed (exit code 137).**
-Raise that service's `mem_limit` and record the change and its trigger in
-`RESOURCE-NOTES.md` — a limit that had to be raised is the most useful number on
-that page.
+logging while debugging.
 
 ## Before real members depend on this
 
-Not done, and not in scope for session 1. Track separately:
-
-- [ ] TLS in front of web/api/events; stop serving credentials over plaintext.
-- [ ] A real SMTP relay configured, and `mailpit` confirmed **not** running.
+- [ ] TLS terminating at nginx; stop serving credentials over plaintext HTTP.
+- [ ] A real relay replacing Mailpit, and Mailpit confirmed **not running**.
 - [ ] `DO_NOT_BROADCAST=false` only after the roster is verified.
-- [ ] Department 1 not in use, or `BypassDoNotBroadcastDepartments` overridden.
-- [ ] Every `CHANGEME_*` replaced, and any credential that was ever pasted
-      somewhere it should not have been rotated.
-- [ ] Backups for `docker-data/sql/` and `docker-data/mongo/`.
-
-## Teardown
-
-```bash
-docker compose down          # keep data
-docker compose down -v       # also drop volumes; next start re-inits Mongo/Rabbit users
-```
-
-SQL Server data lives in bind mounts under `docker-data/sql/`, so `-v` does not
-clear it. Delete those directories by hand for a clean slate.
+- [ ] Department 1 unused, or `BypassDoNotBroadcastDepartments` overridden.
+- [ ] Backups scheduled for the `redcap_mssql-data` and `redcap_mongo-data` volumes.
+- [ ] Droplet resized if `RESOURCE-NOTES.md` shows sustained pressure.
