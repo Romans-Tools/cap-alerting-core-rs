@@ -233,6 +233,9 @@ services:
       rgmain:
         ipv4_address: 172.16.193.55
     build: ./db
+    # CAP-MOD: upstream sets no restart policy here, so after an OOM kill or a
+    # droplet reboot the app services came back without their database.
+    restart: always
     environment:
       # CAP-MOD: password now supplied from Docker/.env instead of hardcoded.
       # Docker/db/initdbs.sh reads the same variable.
