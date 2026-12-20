@@ -8,20 +8,11 @@ to the droplet sizing decision, so record real numbers, not estimates.
 Nothing has been deployed yet. The limits below are configured values, not
 observations.
 
-**The droplet is smaller than the stack was originally provisioned for.**
-`redcap-prod` is 2 vCPU / **3.82 GB RAM** / 113 GB disk (Ubuntu 24.04.4). The
-original limits totalled 6.9 GB — about 1.8× the droplet's RAM — so they were
-retuned down to **4448 MB** of ceilings.
-
-That total still exceeds physical RAM, deliberately. `mem_limit` is a
-per-container ceiling that stops one service starving the others, not a
-reservation. What has to fit is *combined actual usage*, projected at
-**~2.5–2.8 GB** against 3.82 GB. The tables below exist to replace that
-projection with measurements.
-
-`db` is pinned at 2048m and **cannot go lower** — SQL Server refuses to start
-when its container limit is under ~2000MB. If the stack does not fit, the
-remaining move is resizing the droplet, not shaving limits.
+Limits are sized for an **8 GB** droplet and total **6912 MB** (**7040 MB** with
+Mailpit), leaving roughly 900 MB for the host. The first droplet had 3.82 GB and
+its limits were cut to 4448 MB, still more than its RAM. It was destroyed before
+anything was measured, and the limits went back to their session-spec values for
+its replacement.
 
 ## How to capture
 
@@ -32,8 +23,7 @@ docker --context redcap-prod stats --no-stream \
   --format "table {{.Name}}\t{{.MemUsage}}\t{{.MemPerc}}\t{{.CPUPerc}}"
 ```
 
-Also capture host-level memory, since the overcommit means host pressure matters
-more than any single container's percentage:
+Also capture host-level memory, which includes the OS and Docker itself:
 
 ```bash
 ssh redcap-prod "free -h; cat /proc/swaps"
@@ -55,51 +45,46 @@ being applied and the numbers below are meaningless.
 
 ## Configured limits
 
-Retuned for the 3.82 GB droplet. Original session-spec values in brackets.
+Values used for the earlier 3.82 GB droplet in brackets.
 
 | Service | mem_limit | Notes |
 |---|---|---|
-| db | 2048m [2560m] | **Floor — cannot go lower.** SQL Server refuses to start below ~2000MB. `MSSQL_MEMORY_LIMIT_MB=1024` [2048] keeps the buffer pool inside the container limit; without it SQL Server sizes to host RAM and gets OOM-killed. |
-| worker | 448m [768m] | Highest app service — runs the `DODBUPGRADE` schema migration, the memory peak of the bring-up. |
-| web | 384m [768m] | |
-| api | 384m [768m] | |
-| events | 320m [512m] | |
-| mongodb | 320m [512m] | |
-| rabbitmq | 320m [512m] | Plain `rabbitmq:3`; the management plugin (~100m) was dropped. |
-| redis | 96m [256m] | |
-| nginx | 64m [128m] | Inert; holding 80/443 for future TLS. |
-| certbot | 64m [128m] | Inert. |
-| **Subtotal (default)** | **4448m** | |
-| mailpit | 96m [128m] | Profile-gated; running for this deployment as the mail target. |
-| **Total (with mailpit)** | **4544m** | Ceilings, not expected usage — see above. |
+| db | 2560m [2048m] | `MSSQL_MEMORY_LIMIT_MB=2048` [1024] keeps SQL Server inside the container limit. Never below 2048m: SQL Server refuses to start under ~2000MB. |
+| worker | 768m [448m] | Runs the `DODBUPGRADE` schema migration, the expected memory peak of the bring-up. |
+| web | 768m [384m] | |
+| api | 768m [384m] | |
+| events | 512m [320m] | |
+| mongodb | 512m [320m] | |
+| rabbitmq | 512m [320m] | Plain `rabbitmq:3`; the management plugin (~100m) was dropped. |
+| redis | 256m [96m] | |
+| nginx | 128m [64m] | Inert; holding 80/443 for future TLS. |
+| certbot | 128m [64m] | Inert. |
+| **Subtotal (default)** | **6912m** [4448m] | |
+| mailpit | 128m [96m] | Profile-gated; running for this deployment as the mail target. |
+| **Total (with mailpit)** | **7040m** [4544m] | Ceilings, not expected usage. |
 
 Removed relative to upstream: `elk` (sebp/elk), which alone wanted roughly 2 GB.
-
-Against 3.82 GB of host RAM, the default-profile ceilings overcommit by ~537 MB
-and the mailpit-inclusive total by ~633 MB. A swap file covers that; see
-[`README-BRINGUP.md`](README-BRINGUP.md).
 
 ## Measured — idle
 
 _Fill in after bring-up. Date, Docker version, and host OS matter; record them._
 
-Captured: _(date)_ · Host: redcap-prod, Ubuntu 24.04.4, 2 vCPU / 3.82 GB ·
-Docker 29.7.1 · Swap: _(size / in use)_
+Captured: _(date)_ · Host: redcap-prod, Ubuntu 24.04, 8 GB · Docker _(version)_ · Swap: _(size / in use)_
 
 | Service | Mem usage | Limit | % of limit | CPU % |
 |---|---|---|---|---|
-| db | | 2048m | | |
-| worker | | 448m | | |
-| web | | 384m | | |
-| api | | 384m | | |
-| events | | 320m | | |
-| mongodb | | 320m | | |
-| rabbitmq | | 320m | | |
-| redis | | 96m | | |
-| mailpit | | 96m | | |
-| nginx | | 64m | | |
-| certbot | | 64m | | |
-| **Total** | | **4544m** | | |
+| db | | 2560m | | |
+| worker | | 768m | | |
+| web | | 768m | | |
+| api | | 768m | | |
+| events | | 512m | | |
+| mongodb | | 512m | | |
+| rabbitmq | | 512m | | |
+| redis | | 256m | | |
+| mailpit | | 128m | | |
+| nginx | | 128m | | |
+| certbot | | 128m | | |
+| **Total** | | **7040m** | | |
 
 Host-level (`free -h`): total ___ / used ___ / available ___ / swap used ___
 
@@ -109,15 +94,15 @@ Captured: _(date)_
 
 | Service | Mem usage | Limit | % of limit | CPU % |
 |---|---|---|---|---|
-| db | | 2048m | | |
-| worker | | 448m | | |
-| web | | 384m | | |
-| api | | 384m | | |
-| events | | 320m | | |
-| mongodb | | 320m | | |
-| rabbitmq | | 320m | | |
-| redis | | 96m | | |
-| mailpit | | 96m | | |
+| db | | 2560m | | |
+| worker | | 768m | | |
+| web | | 768m | | |
+| api | | 768m | | |
+| events | | 512m | | |
+| mongodb | | 512m | | |
+| rabbitmq | | 512m | | |
+| redis | | 256m | | |
+| mailpit | | 128m | | |
 | **Total** | | | | |
 
 Host-level (`free -h`): total ___ / used ___ / available ___ / swap used ___

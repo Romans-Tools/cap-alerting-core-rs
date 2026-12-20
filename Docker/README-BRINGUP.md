@@ -32,31 +32,34 @@ required variables.
 
 | | |
 |---|---|
-| Host | Ubuntu 24.04.4 LTS, 2 vCPU, **3.82 GB RAM**, 113 GB disk |
-| Docker | Engine 29.7.1, Compose v5.3.1 |
+| Host | Ubuntu 24.04 LTS, **8 GB RAM** (replacement droplet, not yet created) |
+| Docker | Engine + Compose plugin _(record versions once created)_ |
 | SSH user | `deploy` (member of `docker`, **no passwordless sudo**) |
 | Firewall | **22 / 80 / 443 only** |
 
-### Memory: this droplet is small for this stack
+### Memory
 
-Configured ceilings total **4448 MB** against **3.82 GB** of RAM. That
-overcommit is deliberate — `mem_limit` is a per-container ceiling that stops one
-service starving the others, not a reservation. Expected combined usage is
-**~2.5–2.8 GB**.
+Sized for an **8 GB** droplet. Configured ceilings total **6912 MB**, or
+**7040 MB** with Mailpit, so they fit in physical RAM with roughly 900 MB left
+for the host. `mem_limit` is a per-container ceiling, not a reservation; actual
+usage should be lower, but has not been measured yet.
+
+**Do not deploy these limits to a 4 GB droplet.** The ceilings would total nearly
+twice its RAM.
 
 | Service | mem_limit | Note |
 |---|---|---|
-| db | 2048m | **Floor, not a choice.** SQL Server refuses to start when its container limit is below ~2000MB. `MSSQL_MEMORY_LIMIT_MB=1024` keeps the buffer pool well inside it. |
-| worker | 448m | Highest of the app services — it runs the `DODBUPGRADE` schema migration, the memory peak of the whole bring-up. |
-| web / api | 384m each | |
-| events / mongodb / rabbitmq | 320m each | |
-| redis | 96m | |
-| mailpit | 96m | Profile-gated, off by default. |
-| nginx / certbot | 64m each | Inert; holding 80/443 for future TLS. |
+| db | 2560m | `MSSQL_MEMORY_LIMIT_MB=2048` keeps SQL Server inside it. Never go below 2048m: SQL Server refuses to start under ~2000MB. |
+| worker | 768m | Runs the `DODBUPGRADE` schema migration, the expected memory peak of the bring-up. |
+| web / api | 768m each | |
+| events / mongodb / rabbitmq | 512m each | |
+| redis | 256m | |
+| mailpit | 128m | Profile-gated, off by default. |
+| nginx / certbot | 128m each | Inert; holding 80/443 for future TLS. |
 
-**Add swap before deploying.** The droplet has none, so a spike during the schema
-migration becomes an OOM kill rather than a slowdown. Requires root, so this is
-an operator step:
+**Confirm swap before deploying.** It is a safety net for spikes during the schema
+migration. If `ssh redcap-prod free -h` shows none, add it (requires root, so this
+is an operator step):
 
 ```bash
 sudo fallocate -l 4G /swapfile
@@ -66,9 +69,6 @@ sudo swapon /swapfile
 echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab   # persist across reboot
 free -h                                                       # confirm
 ```
-
-If the stack turns out not to fit, the honest fix is resizing the droplet to
-8 GB rather than shaving limits further — `db` is already at its floor.
 
 ### Network exposure
 
@@ -212,11 +212,11 @@ There is no backup schedule yet. Set one up before this holds anything real.
 
 ## Troubleshooting
 
-**A container is OOM-killed (exit 137).** The expected failure on this droplet.
+**A container is OOM-killed (exit 137).** It hit its own limit or the host ran out.
 Check `docker --context redcap-prod compose ps` and the exit code. Confirm swap
 is active (`ssh redcap-prod free -h`). Raise that service's `mem_limit` and
-record the change and its trigger in `RESOURCE-NOTES.md`. If `db` is the victim,
-the droplet needs resizing — it is already at its floor.
+record the change and its trigger in `RESOURCE-NOTES.md`. Keep the
+sum of all limits below physical RAM; past that, resize the droplet.
 
 **`db` restarts in a loop.** Either the `sa` password fails SQL Server's
 complexity policy, or the container limit is below ~2000MB. Both appear in
